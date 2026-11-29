@@ -1,69 +1,70 @@
-from flask import Flask, render_template, request, jsonify
-from langchain.chains import RetrievalQA
-from langchain_pinecone import PineconeVectorStore
-from src.helper import download_embeddings
-from src.prompt import system_prompt
-
-from transformers import pipeline
-from langchain_community.llms import HuggingFacePipeline
-from langchain.prompts import PromptTemplate
+import logging
+import os
+import threading
 
 from dotenv import load_dotenv
-import os
+from flask import Flask, jsonify, render_template, request
+from langchain.chains import create_retrieval_chain
+from langchain.chains.combine_documents import create_stuff_documents_chain
+from langchain_core.prompts import ChatPromptTemplate
+from langchain_pinecone import PineconeVectorStore
 
-# load environment variables (Pinecone API key)
+from src.helper import download_embeddings, load_llm
+from src.prompt import system_prompt
+
 load_dotenv()
+
+logging.basicConfig(level=logging.INFO)
+logger = logging.getLogger(__name__)
 
 app = Flask(__name__)
 
-# -------------------------
-# Load embeddings
-# -------------------------
-embedding = download_embeddings()
+DEFAULT_INDEX_NAME = "medicalbot-nemotron"
+MAX_QUERY_LENGTH = 2000
 
-index_name = "medical-chatbot"
+_rag_chain = None
+_chain_lock = threading.Lock()
 
-# -------------------------
-# Load Pinecone vector DB
-# -------------------------
-docsearch = PineconeVectorStore.from_existing_index(
-    index_name=index_name,
-    embedding=embedding
-)
 
-# -------------------------
-# Load FLAN-T5 model
-# -------------------------
-pipe = pipeline(
-    "text2text-generation",
-    model="google/flan-t5-base",
-    max_length=256
-)
+def get_rag_chain():
+    """Initialize and cache the Pinecone + NVIDIA RAG chain."""
+    global _rag_chain
+    if _rag_chain is not None:
+        return _rag_chain
 
-llm = HuggingFacePipeline(pipeline=pipe)
+    with _chain_lock:
+        if _rag_chain is not None:
+            return _rag_chain
 
-# -------------------------
-# Prompt template
-# -------------------------
-prompt = PromptTemplate(
-    template=system_prompt,
-    input_variables=["context", "question"]
-)
+        if not os.getenv("PINECONE_API_KEY"):
+            raise ValueError(
+                "PINECONE_API_KEY not found. Set it in your .env file or environment."
+            )
 
-# -------------------------
-# Retrieval QA chain
-# -------------------------
-qa = RetrievalQA.from_chain_type(
-    llm=llm,
-    chain_type="stuff",
-    retriever=docsearch.as_retriever(search_kwargs={"k": 3}),
-    return_source_documents=True,
-    chain_type_kwargs={"prompt": prompt}
-)
+        index_name = os.getenv("PINECONE_INDEX_NAME", DEFAULT_INDEX_NAME)
+        embedding = download_embeddings()
+        docsearch = PineconeVectorStore.from_existing_index(
+            index_name=index_name,
+            embedding=embedding,
+            text_key="text",
+        )
+        retriever = docsearch.as_retriever(
+            search_type="similarity",
+            search_kwargs={"k": 5},
+        )
+        llm = load_llm()
+        prompt = ChatPromptTemplate.from_messages(
+            [
+                ("system", system_prompt),
+                ("human", "{input}"),
+            ]
+        )
+        question_answer_chain = create_stuff_documents_chain(llm, prompt)
+        _rag_chain = create_retrieval_chain(retriever, question_answer_chain)
 
-# -------------------------
-# Routes
-# -------------------------
+    return _rag_chain
+
+
 @app.route("/")
 def index():
     return render_template("index.html")
@@ -71,17 +72,37 @@ def index():
 
 @app.route("/chat", methods=["POST"])
 def chat():
-    data = request.json
-    query = data["message"]
+    payload = request.get_json(silent=True)
+    if not isinstance(payload, dict):
+        return jsonify({"error": "Invalid JSON request body."}), 400
 
-    result = qa.invoke({"query": query})
-    answer = result["result"]
+    raw_message = payload.get("message")
+    if not isinstance(raw_message, str) or not raw_message.strip():
+        return jsonify({"error": "Please enter a medical question."}), 400
 
-    return jsonify({"response": answer})
+    query = raw_message.strip()
+    if len(query) > MAX_QUERY_LENGTH:
+        return jsonify(
+            {"error": f"Question is too long (max {MAX_QUERY_LENGTH} characters)."}
+        ), 400
+
+    try:
+        rag_chain = get_rag_chain()
+        result = rag_chain.invoke({"input": query})
+        answer = (result.get("answer") or "").strip()
+        if not answer:
+            answer = "I could not generate an answer for that question. Please try rephrasing."
+        return jsonify({"response": answer})
+    except ValueError as exc:
+        logger.error("Configuration error during chat: %s", exc)
+        return jsonify({"error": str(exc)}), 500
+    except Exception:
+        logger.exception("Unexpected error while processing chat request")
+        return jsonify(
+            {"error": "Unable to generate a response right now. Please try again."}
+        ), 500
 
 
-# -------------------------
-# Run app
-# -------------------------
 if __name__ == "__main__":
-    app.run(host="0.0.0.0", port=8080)
+    port = int(os.getenv("PORT", 8080))
+    app.run(host="0.0.0.0", port=port)
