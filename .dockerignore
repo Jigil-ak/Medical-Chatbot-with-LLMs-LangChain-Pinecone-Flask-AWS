@@ -1,0 +1,12 @@
+.git
+.github
+.gitignore
+.env
+.venv
+venv
+env
+__pycache__
+*.py[cod]
+*.egg-info
+.vscode
+reasearch
